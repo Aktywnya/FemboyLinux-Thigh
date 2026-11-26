@@ -192,6 +192,10 @@ int tar_extract(const char *tar_path, const char *dest)
         int v7 = 1;
         for (size_t i = 0; i < 6; i++) if (h.magic[i]) { v7 = 0; break; }
         if (!v7 && memcmp(h.magic, "ustar", 5) != 0) { rc = -1; break; }
+        /* Only POSIX ustar\0/00 has a prefix field. GNU tar reuses those
+           bytes for atime/ctime - treating them as a path corrupts names. */
+        int posix = !v7 && !memcmp(h.magic, "ustar\0", 6)
+                    && h.version[0] == '0' && h.version[1] == '0';
         unsigned long size = octal_val(h.size);
 
         /* POSIX pax extended headers carry sub-second timestamps and long
@@ -215,8 +219,10 @@ int tar_extract(const char *tar_path, const char *dest)
 
         char name[4096];
         if (long_name[0]) snprintf(name, sizeof(name), "%s", long_name);
-        else if (h.prefix[0]) snprintf(name, sizeof(name), "%s/%s", h.prefix, h.name);
-        else snprintf(name, sizeof(name), "%s", h.name);
+        else if (posix && h.prefix[0])
+            snprintf(name, sizeof(name), "%.*s/%.*s",
+                     (int)sizeof(h.prefix), h.prefix, (int)sizeof(h.name), h.name);
+        else snprintf(name, sizeof(name), "%.*s", (int)sizeof(h.name), h.name);
         long_name[0] = 0;
         size_t nl = strlen(name);
         if (nl && name[nl - 1] == '/') name[nl - 1] = 0;
