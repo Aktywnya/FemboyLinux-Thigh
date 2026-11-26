@@ -33,6 +33,7 @@ static void usage(void)
            "  crush <pkg>       fetch, build and install a package\n"
            "  strip <pkg>       remove a package (--all purges configs)\n"
            "  maid              remove orphans and clean old cache entries\n"
+           "  refresh           fetch recipe repo over HTTPS (metadata only)\n"
            "  sync              copy recipes from THIGH_REPO_SRC into the repo\n"
            "  dress             rebuild packages whose recipe version changed\n"
            "  peek <pkg>        show a recipe\n"
@@ -87,6 +88,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "maid")) return cmd_maid();
     if (!strcmp(cmd, "dress")) return cmd_dress();
+    if (!strcmp(cmd, "refresh")) return cmd_refresh();
     if (!strcmp(cmd, "sync")) return cmd_sync();
     if (!strcmp(cmd, "flex")) return cmd_flex();
     if (!strcmp(cmd, "pat")) return cmd_pat(i < argc ? argv[i] : NULL);

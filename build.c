@@ -40,8 +40,18 @@ static char *source_ext(const char *url)
 {
     if (strstr(url, ".tar.xz")) return ".tar.xz";
     if (strstr(url, ".tar.gz") || strstr(url, ".tgz")) return ".tar.gz";
+    if (strstr(url, ".pem")) return ".pem";
+    if (strstr(url, ".crt")) return ".crt";
     if (strstr(url, ".tar")) return ".tar";
     return ".tar";
+}
+
+/* Raw single-file sources (e.g. a CA bundle) are copied into the build dir
+   verbatim instead of being treated as a tarball. */
+static int source_is_raw(const char *url)
+{
+    const char *ext = source_ext(url);
+    return !strcmp(ext, ".pem") || !strcmp(ext, ".crt");
 }
 
 static char *find_source_dir(const char *tmp)
@@ -126,21 +136,24 @@ int cmd_crush(const char *spec)
         if (asprintf(&tarpath, "%s/%s-%s.tar", srcdir2, r.name, r.version) < 0)
             ui_die("out of memory");
         free(srcdir2);
-        char *tar = NULL;
-        size_t tar_len = 0;
-        if (strstr(local, ".tar.gz")) {
-            tar = gunzip_buf(raw, raw_len, &tar_len);
-            if (!tar) ui_die("gzip decompression failed");
-        } else if (strstr(local, ".tar.xz")) {
-            tar = unxz_buf(raw, raw_len, &tar_len);
-            if (!tar) ui_die("xz decompression failed");
-        } else {
-            tar = malloc(raw_len);
-            memcpy(tar, raw, raw_len);
-            tar_len = raw_len;
+        if (!source_is_raw(r.source)) {
+            char *tar = NULL;
+            size_t tar_len = 0;
+            if (strstr(local, ".tar.gz")) {
+                tar = gunzip_buf(raw, raw_len, &tar_len);
+                if (!tar) ui_die("gzip decompression failed");
+            } else if (strstr(local, ".tar.xz")) {
+                tar = unxz_buf(raw, raw_len, &tar_len);
+                if (!tar) ui_die("xz decompression failed");
+            } else {
+                tar = malloc(raw_len);
+                memcpy(tar, raw, raw_len);
+                tar_len = raw_len;
+            }
+            write_file(tarpath, tar, tar_len);
+            free(tar);
         }
-        write_file(tarpath, tar, tar_len);
-        free(tar); free(raw); free(err);
+        free(raw); free(err);
     }
 
     /* Build in a private directory. Respect TMPDIR - kernel source trees
@@ -157,7 +170,20 @@ int cmd_crush(const char *spec)
     free(tmpl);
     g_build_tmp = tmp;
     atexit(build_tmp_cleanup);
-    if (has_source && tar_extract(tarpath, tmp) != 0) ui_die("cannot extract source");
+    if (has_source) {
+        if (source_is_raw(r.source)) {
+            const char *base = strrchr(r.source, '/');
+            base = base ? base + 1 : r.source;
+            size_t rl = 0;
+            char *rb = read_file(local, &rl);
+            if (!rb) ui_die("cannot read cached source %s", local);
+            char *dst = path_join(tmp, base);
+            write_file(dst, rb, rl);
+            free(dst); free(rb);
+        } else if (tar_extract(tarpath, tmp) != 0) {
+            ui_die("cannot extract source");
+        }
+    }
     char *src = find_source_dir(tmp);
     char *destdir = path_join(tmp, "dest");
     mkdir_p(destdir);
@@ -445,5 +471,58 @@ int cmd_sync(void)
         ui_die("cannot sync recipes from %s", from);
     free(repodir);
     ui_ok("synced %d recipe(s)", g_sync_count);
+    return 0;
+}
+
+/* Refresh the recipe repo over HTTPS. This is the in-system counterpart of
+   `apt update` / `pacman -Sy`: it only replaces metadata, never rebuilds. */
+int cmd_refresh(void)
+{
+    const char *url = getenv("THIGH_REPO_URL");
+    if (!url || !*url)
+        url = "https://github.com/Aktywnya/FemboyLinux-Recipes/archive/refs/heads/main.tar.gz";
+    ui_info("refreshing recipes from %s", url);
+
+    char *err = NULL;
+    size_t raw_len = 0;
+    void *raw = fetch_url(url, &raw_len, &err);
+    if (!raw) ui_die("repo fetch failed: %s", err ? err : "unknown error");
+
+    size_t tar_len = 0;
+    char *tar = gunzip_buf(raw, raw_len, &tar_len);
+    if (!tar) ui_die("repo archive is not gzip");
+    free(raw);
+
+    char *cache = cache_dir("src");
+    char *tarpath = path_join(cache, "recipes-main.tar");
+    write_file(tarpath, tar, tar_len);
+    free(tar); free(cache);
+
+    const char *tmpbase = getenv("TMPDIR");
+    if (!tmpbase || !*tmpbase) tmpbase = "/tmp";
+    char *tmpl = path_join(tmpbase, "thigh-repo-XXXXXX");
+    if (!mkdtemp(tmpl)) ui_die("mkdtemp failed");
+    char *tmp = strdup(tmpl);
+    free(tmpl);
+    if (!tmp) ui_die("out of memory");
+    if (tar_extract(tarpath, tmp) != 0) ui_die("cannot extract repo archive");
+    free(tarpath);
+
+    char *src = find_source_dir(tmp);
+    const char *envrepo = getenv("THIGH_REPO");
+    char *repo = envrepo && *envrepo ? strdup(envrepo) : rooted("/var/lib/thigh/repo");
+    nftw(repo, unlink_cb, 16, FTW_DEPTH | FTW_PHYS);   /* wipe old metadata */
+    mkdir_p(repo);
+
+    g_sync_from = src;
+    g_sync_to = repo;
+    g_sync_count = 0;
+    if (nftw(src, sync_cb, 16, FTW_PHYS) != 0) ui_die("cannot install recipes");
+    int count = g_sync_count;
+
+    nftw(tmp, unlink_cb, 16, FTW_DEPTH | FTW_PHYS);
+    rmdir(tmp);
+    free(src); free(repo); free(tmp);
+    ui_ok("refreshed %d recipe(s)", count);
     return 0;
 }

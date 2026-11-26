@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define THIGH_VERSION "0.1.1"
+#define THIGH_VERSION "0.2.0"
 
 /* Runtime options (set by main.c) */
 extern const char *g_root;    /* sysroot prefix, "" for live system */
@@ -97,5 +97,6 @@ int cmd_dress(void);
 int cmd_pat(const char *name);
 int cmd_flex(void);
 int cmd_sync(void);
+int cmd_refresh(void);
 
 #endif
