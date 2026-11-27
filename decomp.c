@@ -83,6 +83,13 @@ void *unxz_buf(const void *data, size_t len, size_t *out_len)
     return NULL;
 }
 
+/* miniz callback: write each decompressed chunk straight to the tar file. */
+static int gunzip_put(const void *buf, int len, void *user)
+{
+    FILE *out = user;
+    return len == 0 || fwrite(buf, 1, (size_t)len, out) == (size_t)len;
+}
+
 /* Streaming decompression to a file. Input still arrives as one buffer (the
    fetched tarball), but the expanded tar is never held in RAM at once. */
 int gunzip_stream(const void *data, size_t len, FILE *out)
@@ -102,25 +109,14 @@ int gunzip_stream(const void *data, size_t len, FILE *out)
     if (flg & 2) pos += 2;
     if (pos + 8 > len) return -1;
 
-    tinfl_decompressor inflator;
-    tinfl_init(&inflator);
-    unsigned char buf[1u << 20];
-    size_t end = len - 8;                 /* CRC32 + ISIZE trailer */
-    while (pos < end) {
-        size_t in_left = end - pos;
-        if (in_left > (1u << 16)) in_left = 1u << 16;
-        size_t out_left = sizeof(buf);
-        unsigned flags = pos + in_left < end ? TINFL_FLAG_HAS_MORE_INPUT : 0;
-        tinfl_status st = tinfl_decompress(&inflator, p + pos, &in_left,
-                                           buf, buf, &out_left, flags);
-        pos += in_left;
-        size_t wrote = sizeof(buf) - out_left;
-        if (wrote && fwrite(buf, 1, wrote, out) != wrote) return -1;
-        if (st == TINFL_STATUS_DONE) return 0;
-        if (st != TINFL_STATUS_NEEDS_MORE_INPUT &&
-            st != TINFL_STATUS_HAS_MORE_OUTPUT) return -1;
-    }
-    return -1;
+    /* The raw tinfl API needs a stable LZ window. Using the same 1 MiB buffer
+       as both dictionary and fresh output on every call silently corrupts
+       back-references (a gzip tarball then loses files). miniz's callback
+       helper keeps the 32 KiB window intact and streams chunks for us. */
+    size_t deflate_len = len - pos - 8;  /* CRC32 + ISIZE trailer */
+    size_t consumed = deflate_len;
+    return tinfl_decompress_mem_to_callback(p + pos, &consumed,
+                                            gunzip_put, out, 0) ? 0 : -1;
 }
 
 int unxz_stream(const void *data, size_t len, FILE *out)
