@@ -11,6 +11,9 @@
    them - also when ui_die() exits early via atexit(). */
 static char *g_build_tmp = NULL;
 
+static int repo_sync_from(const char *from);
+static int repo_refresh(void);
+
 static int unlink_cb(const char *path, const struct stat *st, int type, struct FTW *ftw)
 {
     (void)st; (void)ftw;
@@ -137,21 +140,13 @@ int cmd_crush(const char *spec)
             ui_die("out of memory");
         free(srcdir2);
         if (!source_is_raw(r.source)) {
-            char *tar = NULL;
-            size_t tar_len = 0;
-            if (strstr(local, ".tar.gz")) {
-                tar = gunzip_buf(raw, raw_len, &tar_len);
-                if (!tar) ui_die("gzip decompression failed");
-            } else if (strstr(local, ".tar.xz")) {
-                tar = unxz_buf(raw, raw_len, &tar_len);
-                if (!tar) ui_die("xz decompression failed");
-            } else {
-                tar = malloc(raw_len);
-                memcpy(tar, raw, raw_len);
-                tar_len = raw_len;
-            }
-            write_file(tarpath, tar, tar_len);
-            free(tar);
+            FILE *tf = fopen(tarpath, "wb");
+            if (!tf) ui_die("cannot create %s", tarpath);
+            int ok;
+            if (strstr(local, ".tar.gz")) ok = gunzip_stream(raw, raw_len, tf) == 0;
+            else if (strstr(local, ".tar.xz")) ok = unxz_stream(raw, raw_len, tf) == 0;
+            else ok = fwrite(raw, 1, raw_len, tf) == raw_len;
+            if (fclose(tf) != 0 || !ok) ui_die("decompression failed for %s", local);
         }
         free(raw); free(err);
     }
@@ -183,6 +178,10 @@ int cmd_crush(const char *spec)
         } else if (tar_extract(tarpath, tmp) != 0) {
             ui_die("cannot extract source");
         }
+        /* The expanded tar is only a build intermediate. Keep the compressed
+           source in the cache (reusable offline) but drop the huge .tar -
+           gcc alone expands to over 1 GB. */
+        unlink(tarpath);
     }
     char *src = find_source_dir(tmp);
     char *destdir = path_join(tmp, "dest");
@@ -198,10 +197,15 @@ int cmd_crush(const char *spec)
     /* GCC 16 defaults to C23 / C++20. Pin older standards so vintage
        sources (GMP configure tests, dinit's allocator::construct) still
        build. Keep them separate: -std=gnu17 is invalid for g++. */
-    const char *cflags = g_monster ? "-O3 -march=native -pipe -std=gnu17"
-                                   : "-O2 -pipe -std=gnu17";
-    const char *cxxflags = g_monster ? "-O3 -march=native -pipe -std=gnu++17"
-                                     : "-O2 -pipe -std=gnu++17";
+    /* Modern toolchains (gcc 16, clang) need their native language defaults:
+       forcing -std=gnu17 breaks GCC's own libgcc (bool) and LLVM. */
+    int nostd = strstr(r.flags, "nostd") != NULL;
+    const char *cflags = nostd ? (g_monster ? "-O3 -march=native -pipe" : "-O2 -pipe")
+                        : (g_monster ? "-O3 -march=native -pipe -std=gnu17"
+                                     : "-O2 -pipe -std=gnu17");
+    const char *cxxflags = nostd ? (g_monster ? "-O3 -march=native -pipe" : "-O2 -pipe")
+                          : (g_monster ? "-O3 -march=native -pipe -std=gnu++17"
+                                       : "-O2 -pipe -std=gnu++17");
     char jobs[16];
     snprintf(jobs, sizeof(jobs), "%d", g_monster ? count_nproc() : 1);
     setenv("DESTDIR", destdir, 1);
@@ -365,6 +369,19 @@ int cmd_maid(void)
 
 int cmd_dress(void)
 {
+    /* One universal command: refresh metadata first, then rebuild what
+       changed. Bootstrap/dev sets THIGH_REPO_SRC, installed systems use
+       HTTPS; THIGH_OFFLINE=1 keeps the local cache. */
+    const char *local = getenv("THIGH_REPO_SRC");
+    const char *offline = getenv("THIGH_OFFLINE");
+    if (local && *local) {
+        if (repo_sync_from(local) != 0) return -1;
+    } else if (!offline || !*offline) {
+        if (repo_refresh() != 0) return -1;
+    } else {
+        ui_info("offline: using cached recipes");
+    }
+
     char **names; size_t n;
     db_list_names(&names, &n);
     int updated = 0;
@@ -458,25 +475,25 @@ static int sync_cb(const char *path, const struct stat *st, int type, struct FTW
     return 0;
 }
 
-int cmd_sync(void)
+static int repo_sync_from(const char *from)
 {
-    const char *from = getenv("THIGH_REPO_SRC");
     if (!from || !*from) from = "recipes";
+    const char *src = from;
     char *repodir = rooted("/var/lib/thigh/repo");
-    while (strlen(from) > 1 && from[strlen(from) - 1] == '/') from--;
-    g_sync_from = from;
+    while (strlen(src) > 1 && src[strlen(src) - 1] == '/') src--;
+    g_sync_from = src;
     g_sync_to = repodir;
     g_sync_count = 0;
-    if (nftw(from, sync_cb, 16, FTW_PHYS) != 0)
-        ui_die("cannot sync recipes from %s", from);
+    if (nftw(src, sync_cb, 16, FTW_PHYS) != 0)
+        ui_die("cannot sync recipes from %s", src);
     free(repodir);
     ui_ok("synced %d recipe(s)", g_sync_count);
     return 0;
 }
 
-/* Refresh the recipe repo over HTTPS. This is the in-system counterpart of
-   `apt update` / `pacman -Sy`: it only replaces metadata, never rebuilds. */
-int cmd_refresh(void)
+/* Refresh the recipe repo over HTTPS. Only replaces metadata, never rebuilds.
+   Called by the universal `dress` command, not exposed as a user command. */
+static int repo_refresh(void)
 {
     const char *url = getenv("THIGH_REPO_URL");
     if (!url || !*url)

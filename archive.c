@@ -167,6 +167,44 @@ static void skip_padding(FILE *f, unsigned long size)
     if (pad) fseek(f, (long)pad, SEEK_CUR);
 }
 
+/* POSIX pax extended headers store long paths as `N path=...\n` records.
+   Modern GNU tar emits these even for ustar-compatible magic. */
+static void pax_parse(const char *buf, size_t len,
+                      char *path_out, char *link_out, size_t out_size)
+{
+    size_t i = 0;
+    while (i < len) {
+        size_t n = 0;
+        while (i + n < len && buf[i + n] >= '0' && buf[i + n] <= '9') n++;
+        if (!n || i + n >= len || buf[i + n] != ' ') break;
+        size_t total = (size_t)strtoul(buf + i, NULL, 10);
+        i += n + 1;                 /* skip "<length> " */
+        /* The pax length counts its own digits and the separating space. */
+        size_t rec = total > n + 1 ? total - (n + 1) : 0;
+        if (!rec || i + rec > len) break;
+        const char *eq = memchr(buf + i, '=', rec);
+        if (eq) {
+            size_t klen = (size_t)(eq - (buf + i));
+            size_t vlen = rec - klen - 1;
+            char *dst = NULL;
+            if (klen == 4 && !memcmp(buf + i, "path", 4)) dst = path_out;
+            else if (klen == 8 && !memcmp(buf + i, "linkpath", 8)) dst = link_out;
+            if (dst && vlen < out_size) {
+                /* The record length includes the terminating newline. */
+                if (vlen && buf[i + klen + vlen] == '\n') vlen--;
+                if (vlen && buf[i + klen + vlen] == '\r') vlen--;
+                memcpy(dst, buf + i + klen + 1, vlen);
+                dst[vlen] = 0;
+                if (getenv("THIGH_DEBUG"))
+                    fprintf(stderr, "pax total=%zu rec=%zu klen=%zu vlen=%zu last=%d\n",
+                            total, rec, klen, vlen,
+                            vlen ? (unsigned char)dst[vlen - 1] : -1);
+            }
+        }
+        i += rec;
+    }
+}
+
 /* Preserve archive timestamps. Without this every extracted file looks
    freshly modified and autotools maintainer rules try to re-run aclocal,
    autoconf etc. - tools a minimal build system does not ship. */
@@ -185,13 +223,17 @@ int tar_extract(const char *tar_path, const char *dest)
     Ustar h;
     int rc = 0;
     char long_name[4096] = {0}, long_link[4096] = {0};
+    char pax_path[4096] = {0}, pax_link[4096] = {0};
     while (fread(&h, sizeof(h), 1, f) == 1) {
         if (!memcmp(&h, "\0\0\0\0\0\0\0\0", 8)) break;
         /* GNU tar emits plain v7 headers (zero magic) for simple trees;
            prefix/link fields only apply to ustar, so tolerate both. */
         int v7 = 1;
         for (size_t i = 0; i < 6; i++) if (h.magic[i]) { v7 = 0; break; }
-        if (!v7 && memcmp(h.magic, "ustar", 5) != 0) { rc = -1; break; }
+        if (!v7 && memcmp(h.magic, "ustar", 5) != 0) {
+            if (getenv("THIGH_DEBUG")) fprintf(stderr, "bad magic\n");
+            rc = -1; break;
+        }
         /* Only POSIX ustar\0/00 has a prefix field. GNU tar reuses those
            bytes for atime/ctime - treating them as a path corrupts names. */
         int posix = !v7 && !memcmp(h.magic, "ustar\0", 6)
@@ -202,7 +244,16 @@ int tar_extract(const char *tar_path, const char *dest)
            names. We don't need them; treating them as files creates a
            bogus PaxHeaders/ directory in the extracted tree. */
         if (h.typeflag == 'x' || h.typeflag == 'g') {
-            if (fseek(f, (long)size, SEEK_CUR) != 0) rc = -1;
+            if (size) {
+                char *pax = malloc(size);
+                if (!pax || fread(pax, 1, size, f) != size) {
+                    free(pax);
+                    rc = -1;
+                    break;
+                }
+                pax_parse(pax, size, pax_path, pax_link, sizeof(pax_path));
+                free(pax);
+            }
             skip_padding(f, size);
             continue;
         }
@@ -211,22 +262,32 @@ int tar_extract(const char *tar_path, const char *dest)
         if (h.typeflag == 'L' || h.typeflag == 'K') {
             char *slot = h.typeflag == 'L' ? long_name : long_link;
             size_t want = size > sizeof(long_name) - 1 ? sizeof(long_name) - 1 : (size_t)size;
-            if (fread(slot, 1, want, f) != want) rc = -1;
+            if (fread(slot, 1, want, f) != want) {
+                if (getenv("THIGH_DEBUG")) fprintf(stderr, "longname read failed\n");
+                rc = -1;
+            }
             slot[want] = 0;
             skip_padding(f, size);
             continue;
         }
 
         char name[4096];
-        if (long_name[0]) snprintf(name, sizeof(name), "%s", long_name);
+        if (pax_path[0]) snprintf(name, sizeof(name), "%s", pax_path);
+        else if (long_name[0]) snprintf(name, sizeof(name), "%s", long_name);
         else if (posix && h.prefix[0])
             snprintf(name, sizeof(name), "%.*s/%.*s",
                      (int)sizeof(h.prefix), h.prefix, (int)sizeof(h.name), h.name);
         else snprintf(name, sizeof(name), "%.*s", (int)sizeof(h.name), h.name);
         long_name[0] = 0;
+        pax_path[0] = 0;
         size_t nl = strlen(name);
         if (nl && name[nl - 1] == '/') name[nl - 1] = 0;
-        if (!safe_path(name)) { rc = -1; break; }
+        if (getenv("THIGH_DEBUG"))
+            fprintf(stderr, "tar type=%c size=%lu name=%s\n", h.typeflag, size, name);
+        if (!safe_path(name)) {
+            if (getenv("THIGH_DEBUG")) fprintf(stderr, "unsafe path: %s\n", name);
+            rc = -1; break;
+        }
         char *full = path_join(root, name);
         char *parent = strdup(full);
         char *slash = strrchr(parent, '/');
@@ -239,29 +300,45 @@ int tar_extract(const char *tar_path, const char *dest)
             mkdir(full, mode ? mode : 0755);
         } else if (h.typeflag == '2') {
             unlink(full);
-            const char *target = long_link[0] ? long_link : h.linkname;
-            if (symlink(target, full) != 0) rc = -1;
+            const char *target = pax_link[0] ? pax_link
+                               : (long_link[0] ? long_link : h.linkname);
+            if (symlink(target, full) != 0) {
+                if (getenv("THIGH_DEBUG"))
+                    fprintf(stderr, "symlink failed: %s -> %s\n", full, target);
+                rc = -1;
+            }
             long_link[0] = 0;
+            pax_link[0] = 0;
         } else {
             /* Files left by a previous install may be read-only (e.g.
                libext2fs.a is 0444) or symlinks. Without unlink(), fopen
                fails with EACCES and the whole rebuild breaks. */
             unlink(full);
             FILE *o = fopen(full, "wb");
-            if (!o) { rc = -1; free(full); break; }
+            if (!o) {
+                if (getenv("THIGH_DEBUG")) fprintf(stderr, "fopen failed: %s\n", full);
+                rc = -1; free(full); break;
+            }
             unsigned long left = size;
             char buf[8192];
             while (left) {
                 size_t want = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
                 size_t got = fread(buf, 1, want, f);
-                if (!got) { rc = -1; break; }
-                if (fwrite(buf, 1, got, o) != got) { rc = -1; break; }
+                if (!got) {
+                    if (getenv("THIGH_DEBUG")) fprintf(stderr, "short read: %s\n", name);
+                    rc = -1; break;
+                }
+                if (fwrite(buf, 1, got, o) != got) {
+                    if (getenv("THIGH_DEBUG")) fprintf(stderr, "short write: %s\n", name);
+                    rc = -1; break;
+                }
                 left -= got;
             }
             if (fclose(o) != 0) rc = -1;
             chmod(full, mode ? mode : 0644);
         }
         restore_mtime(full, h.mtime);
+        pax_link[0] = 0;
         skip_padding(f, size);
         free(full);
     }

@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define THIGH_VERSION "0.2.1"
+#define THIGH_VERSION "0.3.0"
 
 /* Runtime options (set by main.c) */
 extern const char *g_root;    /* sysroot prefix, "" for live system */
@@ -42,6 +42,10 @@ void sha256_buf(const void *buf, size_t len, char out[65]);
 /* Decompression (decomp.c): returns malloc'd buffer or NULL */
 void *gunzip_buf(const void *in, size_t in_len, size_t *out_len);
 void *unxz_buf(const void *in, size_t in_len, size_t *out_len);
+/* Streaming variants: write decompressed bytes to `out` in chunks, so large
+   sources (gcc, kernel) never need a fully expanded tar in memory. */
+int gunzip_stream(const void *in, size_t in_len, FILE *out);
+int unxz_stream(const void *in, size_t in_len, FILE *out);
 
 /* Fetch (fetch.c): returns malloc'd buffer */
 void *fetch_url(const char *url, size_t *out_len, char **err);
@@ -55,6 +59,7 @@ typedef struct {
     char sha256[65];
     char deps[512];
     char configs[512];
+    char flags[256];        /* e.g. "nostd" - keep compiler language defaults */
     char build[8192];
 } Recipe;
 
@@ -96,7 +101,6 @@ int cmd_maid(void);
 int cmd_dress(void);
 int cmd_pat(const char *name);
 int cmd_flex(void);
-int cmd_sync(void);
-int cmd_refresh(void);
+
 
 #endif

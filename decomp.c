@@ -82,3 +82,88 @@ void *unxz_buf(const void *data, size_t len, size_t *out_len)
     xz_dec_end(d);
     return NULL;
 }
+
+/* Streaming decompression to a file. Input still arrives as one buffer (the
+   fetched tarball), but the expanded tar is never held in RAM at once. */
+int gunzip_stream(const void *data, size_t len, FILE *out)
+{
+    const unsigned char *p = data;
+    if (len < 18 || p[0] != 0x1f || p[1] != 0x8b || p[2] != 8) return -1;
+    unsigned flg = p[3];
+    size_t pos = 10;
+    if (flg & 4) {
+        if (pos + 2 > len) return -1;
+        size_t xlen = p[pos] | ((size_t)p[pos + 1] << 8);
+        pos += 2 + xlen;
+        if (pos > len) return -1;
+    }
+    if (flg & 8) { while (pos < len && p[pos]) pos++; pos++; }
+    if (flg & 16) { while (pos < len && p[pos]) pos++; pos++; }
+    if (flg & 2) pos += 2;
+    if (pos + 8 > len) return -1;
+
+    tinfl_decompressor inflator;
+    tinfl_init(&inflator);
+    unsigned char buf[1u << 20];
+    size_t end = len - 8;                 /* CRC32 + ISIZE trailer */
+    while (pos < end) {
+        size_t in_left = end - pos;
+        if (in_left > (1u << 16)) in_left = 1u << 16;
+        size_t out_left = sizeof(buf);
+        unsigned flags = pos + in_left < end ? TINFL_FLAG_HAS_MORE_INPUT : 0;
+        tinfl_status st = tinfl_decompress(&inflator, p + pos, &in_left,
+                                           buf, buf, &out_left, flags);
+        pos += in_left;
+        size_t wrote = sizeof(buf) - out_left;
+        if (wrote && fwrite(buf, 1, wrote, out) != wrote) return -1;
+        if (st == TINFL_STATUS_DONE) return 0;
+        if (st != TINFL_STATUS_NEEDS_MORE_INPUT &&
+            st != TINFL_STATUS_HAS_MORE_OUTPUT) return -1;
+    }
+    return -1;
+}
+
+int unxz_stream(const void *data, size_t len, FILE *out)
+{
+    static int crc_ready = 0;
+    if (!crc_ready) {
+        xz_crc32_init();
+        xz_crc64_init();
+        crc_ready = 1;
+    }
+    /* XZ_SINGLE needs the whole expanded stream in one output buffer; use
+       multi-call mode so we can stream huge tarballs (gcc, kernel) in chunks. */
+    struct xz_dec *d = xz_dec_init(XZ_DYNALLOC, 1u << 26);
+    if (!d) return -1;
+    unsigned char buf[1u << 20];
+    struct xz_buf b;
+    memset(&b, 0, sizeof(b));
+    b.in = (const unsigned char *)data;
+    b.in_size = len;
+    b.out = buf;
+    b.out_size = sizeof(buf);
+
+    int rc = -1;
+    for (;;) {
+        size_t in_before = b.in_pos, out_before = b.out_pos;
+        enum xz_ret r = xz_dec_run(d, &b);
+        if (getenv("THIGH_DEBUG"))
+            fprintf(stderr, "xz r=%d in=%zu/%zu out=%zu\n", r,
+                    b.in_pos, b.in_size, b.out_pos - out_before);
+        size_t wrote = b.out_pos - out_before;
+        if (wrote && fwrite(buf + out_before, 1, wrote, out) != wrote) goto done;
+        b.out_pos = 0;
+        if (r == XZ_STREAM_END) { rc = 0; break; }
+        if (r == XZ_UNSUPPORTED_CHECK) continue;
+        if (r == XZ_OK || r == XZ_BUF_ERROR) {
+            /* XZ_BUF_ERROR is allowed once between progress; retry only if
+               this call consumed input or produced output. */
+            if (b.in_pos != in_before || wrote) continue;
+            if (r == XZ_OK) continue;
+        }
+        goto done;
+    }
+done:
+    xz_dec_end(d);
+    return rc;
+}

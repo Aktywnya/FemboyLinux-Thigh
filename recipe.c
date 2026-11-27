@@ -55,6 +55,7 @@ static void set_field(Recipe *r, char *key, char *val)
     else if (!strcmp(key, "sha256")) snprintf(r->sha256, sizeof(r->sha256), "%s", val);
     else if (!strcmp(key, "deps")) snprintf(r->deps, sizeof(r->deps), "%s", val);
     else if (!strcmp(key, "configs")) snprintf(r->configs, sizeof(r->configs), "%s", val);
+    else if (!strcmp(key, "flags")) snprintf(r->flags, sizeof(r->flags), "%s", val);
     else if (!strcmp(key, "build")) snprintf(r->build + strlen(r->build),
                  sizeof(r->build) - strlen(r->build), "%s%s",
                  r->build[0] ? "\n" : "", val);
