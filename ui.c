@@ -79,6 +79,9 @@ char *rooted(const char *path)
 
 void mkdir_p(const char *path)
 {
+    /* tar entries at the root of a sysroot have an empty parent; creating
+       "" (or "/") is a no-op, not an error. */
+    if (!path || !*path || !strcmp(path, "/")) return;
     char *tmp = strdup(path);
     if (!tmp) ui_die("out of memory");
     size_t n = strlen(tmp);
