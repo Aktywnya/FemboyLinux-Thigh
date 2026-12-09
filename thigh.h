@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define THIGH_VERSION "0.3.3"
+#define THIGH_VERSION "0.3.4"
 
 /* Runtime options (set by main.c) */
 extern const char *g_root;    /* sysroot prefix, "" for live system */

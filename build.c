@@ -226,7 +226,16 @@ static int crush_one(const char *spec, int as_dep, int depth)
     (void)depth;
     char *path = NULL;
     if (strchr(spec, '/') && access(spec, R_OK) == 0) path = strdup(spec);
-    else path = recipe_find_or_refresh(spec);
+    else {
+        /* Refresh recipes before resolving so updates are picked up (not only on miss). */
+        const char *local = getenv("THIGH_REPO_SRC");
+        const char *offline = getenv("THIGH_OFFLINE");
+        if (!(local && *local) && !(offline && *offline) && !g_repo_refreshed) {
+            repo_refresh();
+            g_repo_refreshed = 1;
+        }
+        path = recipe_find_or_refresh(spec);
+    }
     if (!path) ui_die("recipe not found: %s", spec);
 
     Recipe r;
