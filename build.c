@@ -3,9 +3,13 @@
 
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <time.h>
 #include <ftw.h>
+#include <sys/wait.h>
+#include <signal.h>
 
 /* Private build trees can hold gigabytes of kernel sources. Always remove
    them - also when ui_die() exits early via atexit(). Keep a small stack so
@@ -369,10 +373,46 @@ static int crush_one(const char *spec, int as_dep, int depth)
     int rc;
     if (g_shy) {
         char *log = path_join(tmp, "build.log");
-        char *cmd;
-        if (asprintf(&cmd, "sh '%s' > '%s' 2>&1", script_path, log) < 0) ui_die("out of memory");
-        rc = system(cmd);
-        free(cmd);
+        pid_t pid = fork();
+        if (pid < 0) ui_die("fork failed: %s", strerror(errno));
+        if (pid == 0) {
+            int fd = open(log, O_WRONLY|O_CREAT|O_TRUNC, 0644);
+            if (fd >= 0) { dup2(fd, STDOUT_FILENO); dup2(fd, STDERR_FILENO); close(fd); }
+            execl("/bin/sh", "sh", script_path, (char *)NULL);
+            _exit(127);
+        }
+        int elapsed = 0;
+        const char spin[] = "|/-\\";
+        int si = 0;
+        int status = 0;
+        for (;;) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) break;
+            if (w < 0 && errno != EINTR) { status = 1; break; }
+            /* count build artifacts as a rough progress hint */
+            char *countcmd = NULL;
+            int objs = 0;
+            if (asprintf(&countcmd, "find '%s' -type f \\( -name '*.o' -o -name '*.a' -o -name '*.so*' \\) 2>/dev/null | wc -l", tmp) > 0) {
+                FILE *cf = popen(countcmd, "r");
+                if (cf) { if (fscanf(cf, "%d", &objs) != 1) objs = 0; pclose(cf); }
+                free(countcmd);
+            }
+            int pct = objs > 0 ? (objs % 100) : ((elapsed * 2) % 100);
+            int width = 24;
+            int fill = (pct * width) / 100;
+            char bar[64]; int bi = 0;
+            for (int k = 0; k < width && bi < (int)sizeof(bar)-1; k++) bar[bi++] = (k < fill ? '=' : (k == fill ? '>' : ' '));
+            bar[bi] = 0;
+            fprintf(stderr, "\r\033[36m[..]\033[0m building %s [%s] %3d%% %c %ds  ", r.name, bar, pct, spin[si % 4], elapsed);
+            fflush(stderr);
+            si++;
+            struct timespec ts = {1, 0}; nanosleep(&ts, NULL);
+            elapsed++;
+        }
+        fprintf(stderr, "\r\033[K");
+        if (WIFEXITED(status)) rc = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status)) rc = 128 + WTERMSIG(status);
+        else rc = status;
         ui_info("build log: %s", log);
         free(log);
     } else {
@@ -406,19 +446,23 @@ static int crush_one(const char *spec, int as_dep, int depth)
     free(nested);
 
     /* Pack, install, record. */
+    if (g_shy) { fprintf(stderr, "\r\033[36m[..]\033[0m installing %s [=>                      ]  10%%  packing\033[K", r.name); fflush(stderr); }
     char *pkgdir = cache_dir("pkg");
     char *pkgpath;
     if (asprintf(&pkgpath, "%s/%s-%s.tar", pkgdir, r.name, r.version) < 0) ui_die("out of memory");
     if (tar_pack(destdir, pkgpath) != 0) ui_die("cannot pack package");
+    if (g_shy) { fprintf(stderr, "\r\033[36m[..]\033[0m installing %s [=========>              ]  40%%  extracting\033[K", r.name); fflush(stderr); }
     const char *target = g_root && *g_root ? g_root : "/";
     if (tar_extract(pkgpath, target) != 0) ui_die("cannot install package");
 
+    if (g_shy) { fprintf(stderr, "\r\033[36m[..]\033[0m installing %s [=================>      ]  70%%  recording\033[K", r.name); fflush(stderr); }
     char *man = path_join(tmp, "manifest");
     if (manifest_write(destdir, man) != 0) ui_die("cannot write manifest");
     size_t manlen = 0;
     char *mantext = read_file(man, &manlen);
     db_put(r.name, &r, mantext);
     free(mantext);
+    if (g_shy) { fprintf(stderr, "\r\033[36m[..]\033[0m installing %s [========================] 100%%  done\033[K\n", r.name); fflush(stderr); }
 
     /* Keep the recipe so peek/dress work on a fresh system. */
     char *repodir = rooted("/var/lib/thigh/repo");
