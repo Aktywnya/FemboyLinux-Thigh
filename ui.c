@@ -88,13 +88,19 @@ void mkdir_p(const char *path)
     for (size_t i = 1; i < n; i++) {
         if (tmp[i] == '/') {
             tmp[i] = 0;
-            if (mkdir(tmp, 0755) == -1 && errno != EEXIST)
+            if (mkdir(tmp, 0755) == -1 && errno != EEXIST) {
+                if (errno == EACCES || errno == EPERM)
+                    ui_die("no root permissions (try sudo): cannot create %s", tmp);
                 ui_die("mkdir %s: %s", tmp, strerror(errno));
+            }
             tmp[i] = '/';
         }
     }
-    if (mkdir(tmp, 0755) == -1 && errno != EEXIST)
+    if (mkdir(tmp, 0755) == -1 && errno != EEXIST) {
+        if (errno == EACCES || errno == EPERM)
+            ui_die("no root permissions (try sudo): cannot create %s", tmp);
         ui_die("mkdir %s: %s", tmp, strerror(errno));
+    }
     free(tmp);
 }
 
@@ -118,7 +124,11 @@ char *read_file(const char *path, size_t *len_out)
 int write_file(const char *path, const char *data, size_t len)
 {
     FILE *f = fopen(path, "wb");
-    if (!f) ui_die("cannot write %s: %s", path, strerror(errno));
+    if (!f) {
+        if (errno == EACCES || errno == EPERM)
+            ui_die("no root permissions (try sudo): cannot write %s", path);
+        ui_die("cannot write %s: %s", path, strerror(errno));
+    }
     size_t w = fwrite(data, 1, len, f);
     if (w != len) {
         fclose(f);

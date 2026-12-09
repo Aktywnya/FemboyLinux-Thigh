@@ -8,11 +8,13 @@
 #include <ftw.h>
 
 /* Private build trees can hold gigabytes of kernel sources. Always remove
-   them - also when ui_die() exits early via atexit(). */
-static char *g_build_tmp = NULL;
+   them - also when ui_die() exits early via atexit(). Keep a small stack so
+   recursive dependency installs don't clobber an outer build's tmp dir. */
+#define BUILD_TMP_MAX 64
+static char *g_build_tmps[BUILD_TMP_MAX];
+static int g_build_tmp_n = 0;
 
 static int repo_sync_from(const char *from);
-static int repo_refresh(void);
 
 static int unlink_cb(const char *path, const struct stat *st, int type, struct FTW *ftw)
 {
@@ -22,12 +24,43 @@ static int unlink_cb(const char *path, const struct stat *st, int type, struct F
     return 0;
 }
 
-static void build_tmp_cleanup(void)
+static void rm_rf_path(const char *path)
 {
-    if (!g_build_tmp) return;
-    nftw(g_build_tmp, unlink_cb, 16, FTW_DEPTH | FTW_PHYS);
-    free(g_build_tmp);
-    g_build_tmp = NULL;
+    if (!path) return;
+    nftw(path, unlink_cb, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+static void build_tmp_cleanup_all(void)
+{
+    while (g_build_tmp_n > 0) {
+        g_build_tmp_n--;
+        rm_rf_path(g_build_tmps[g_build_tmp_n]);
+        free(g_build_tmps[g_build_tmp_n]);
+        g_build_tmps[g_build_tmp_n] = NULL;
+    }
+}
+
+static void build_tmp_push(char *path)
+{
+    if (g_build_tmp_n == 0) atexit(build_tmp_cleanup_all);
+    if (g_build_tmp_n < BUILD_TMP_MAX) g_build_tmps[g_build_tmp_n++] = path;
+    else { /* shouldn't happen; still clean it up eagerly on pop */ }
+}
+
+static void build_tmp_pop(char *path)
+{
+    for (int i = g_build_tmp_n - 1; i >= 0; i--) {
+        if (g_build_tmps[i] == path) {
+            rm_rf_path(path);
+            free(path);
+            for (int j = i; j + 1 < g_build_tmp_n; j++) g_build_tmps[j] = g_build_tmps[j + 1];
+            g_build_tmp_n--;
+            g_build_tmps[g_build_tmp_n] = NULL;
+            return;
+        }
+    }
+    rm_rf_path(path);
+    free(path);
 }
 
 static char *cache_dir(const char *sub)
@@ -85,18 +118,126 @@ static char *find_source_dir(const char *tmp)
     return strdup(tmp);
 }
 
-int cmd_crush(const char *spec)
+/* Count how many installed packages list `name` as a dependency. */
+static int is_base_pkg(const char *name)
 {
+    static const char *base[] = {"thigh","glibc","coreutils","bash","dinit","limine","kernel",NULL};
+    for (int i = 0; base[i]; i++) if (strcmp(name, base[i]) == 0) return 1;
+    return 0;
+}
+
+/* Count how many installed packages list `name` as a dependency. */
+static int dependents_count(const char *name)
+{
+    char **names; size_t n;
+    db_list_names(&names, &n);
+    int count = 0;
+    for (size_t i = 0; i < n; i++) {
+        Pkg p;
+        if (!db_get(names[i], &p)) continue;
+        char *tok = strdup(p.deps);
+        for (char *t = strtok(tok, " \t"); t; t = strtok(NULL, " \t")) {
+            if (strcmp(t, name) == 0) { count++; break; }
+        }
+        free(tok);
+    }
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    return count;
+}
+
+static int crush_one(const char *spec, int as_dep, int depth);
+static int g_repo_refreshed = 0;
+
+/* Find a recipe locally; on miss refresh the repo once (unless local/offline). */
+static char *recipe_find_or_refresh(const char *name)
+{
+    char *p = recipe_find(name);
+    if (p) return p;
+    const char *local = getenv("THIGH_REPO_SRC");
+    const char *offline = getenv("THIGH_OFFLINE");
+    if ((local && *local) || (offline && *offline)) return NULL;
+    if (g_repo_refreshed) return NULL;
+    ui_info("recipe not found locally, refreshing recipes...");
+    repo_refresh();
+    g_repo_refreshed = 1;
+    return recipe_find(name);
+}
+
+/* Simple recursion guard for dependency cycles. */
+static const char *g_crushing[128];
+static int g_crushing_n = 0;
+
+static int crushing_has(const char *name)
+{
+    for (int i = 0; i < g_crushing_n; i++)
+        if (strcmp(g_crushing[i], name) == 0) return 1;
+    return 0;
+}
+static void crushing_push(const char *name) { if (g_crushing_n < 128) g_crushing[g_crushing_n++] = name; }
+static void crushing_pop(const char *name) {
+    for (int i = g_crushing_n - 1; i >= 0; i--) {
+        if (strcmp(g_crushing[i], name) == 0) {
+            for (int j = i; j + 1 < g_crushing_n; j++) g_crushing[j] = g_crushing[j+1];
+            g_crushing_n--; return;
+        }
+    }
+}
+
+static int ensure_deps(const Recipe *r, int depth)
+{
+    if (getenv("THIGH_NO_DEPS") && *getenv("THIGH_NO_DEPS")) {
+        ui_warn("THIGH_NO_DEPS set, skipping dependency resolution for %s", r->name);
+        return 0;
+    }
+    char *tok = strdup(r->deps);
+    if (!tok) return 0;
+    int rc = 0;
+    char *save = NULL;
+    for (char *d = strtok_r(tok, " \t", &save); d; d = strtok_r(NULL, " \t", &save)) {
+        if (db_is_installed(d)) continue;
+        if (is_base_pkg(d)) {
+            /* When installing into a sysroot (--root), base packages must be
+               built into the target. On the live host, assume they're present. */
+            int sysroot_mode = (g_root && *g_root);
+            if (!sysroot_mode) {
+                ui_info("dependency '%s' assumed present (base package)", d);
+                continue;
+            }
+            /* sysroot: fall through and crush it if recipe exists */
+        }
+        if (crushing_has(d)) {
+            ui_warn("dependency cycle detected: %s (skipping)", d);
+            continue;
+        }
+        ui_info("dependency '%s' (needed by %s) is missing, crushing it...", d, r->name);
+        if (crush_one(d, 1, depth + 1) != 0) { rc = -1; break; }
+    }
+    free(tok);
+    return rc;
+}
+
+static int crush_one(const char *spec, int as_dep, int depth)
+{
+    (void)depth;
     char *path = NULL;
     if (strchr(spec, '/') && access(spec, R_OK) == 0) path = strdup(spec);
-    else path = recipe_find(spec);
+    else path = recipe_find_or_refresh(spec);
     if (!path) ui_die("recipe not found: %s", spec);
 
     Recipe r;
-    if (recipe_load(path, &r) != 0) return -1;
+    if (recipe_load(path, &r) != 0) { free(path); return -1; }
+
+    if (crushing_has(r.name)) { free(path); return 0; }
+    crushing_push(r.name);
+
+    /* Resolve dependencies before building this package. */
+    if (ensure_deps(&r, depth) != 0) { crushing_pop(r.name); free(path); return -1; }
+
     ui_info("crushing %s %s", r.name, r.version);
 
     if (!r.build[0]) ui_warn("recipe has no build command (meta package)");
+    (void)as_dep;
 
     /* Fetch and verify source. Meta recipes have no source at all. */
     int has_source = r.source[0] != 0;
@@ -163,8 +304,7 @@ int cmd_crush(const char *spec)
     char *tmp = strdup(mk);
     if (!tmp) ui_die("out of memory");
     free(tmpl);
-    g_build_tmp = tmp;
-    atexit(build_tmp_cleanup);
+    build_tmp_push(tmp);
     if (has_source) {
         if (source_is_raw(r.source)) {
             const char *base = strrchr(r.source, '/');
@@ -216,6 +356,16 @@ int cmd_crush(const char *spec)
     char mf[32]; snprintf(mf, sizeof(mf), "-j%s", jobs);
     setenv("MAKEFLAGS", g_monster ? mf : "", 1);
 
+    /* Some build systems (cmake --install --prefix $DESTDIR/usr) embed DESTDIR
+       into install paths. Normalize so recipes can use either convention. */
+    char *destdir_usr = path_join(destdir, "/usr");
+    char *destdir_usr2 = path_join(destdir, destdir_usr); /* doubled form */
+    /* We only need the canonical path; export it as DESTDIR and also provide
+       THIGH_DESTDIR. The doubled-path bug is handled post-install below. */
+    setenv("THIGH_DESTDIR", destdir, 1);
+    free(destdir_usr2);
+    free(destdir_usr);
+
     int rc;
     if (g_shy) {
         char *log = path_join(tmp, "build.log");
@@ -231,8 +381,29 @@ int cmd_crush(const char *spec)
         rc = system(cmd);
         free(cmd);
     }
-    if (rc != 0) ui_die("build failed for %s", r.name);
+    if (rc != 0) ui_die("build failed for %s (exit %d). Re-run without --shy to see output, or check the build log.", r.name, rc);
     ui_ok(g_uwu ? "compiled %s successfully~" : "compiled %s", r.name);
+
+    /* Normalize doubled DESTDIR nesting: some recipes do
+       `cmake --install build --prefix $DESTDIR/usr` which, when the build
+       system also honors DESTDIR, produces $DESTDIR/$DESTDIR/usr/... */
+    char *nested = path_join(destdir, destdir);
+    struct stat nst;
+    if (stat(nested, &nst) == 0 && S_ISDIR(nst.st_mode)) {
+        char *fix;
+        /* Move nested contents up into destdir, then remove the junk tree.
+           The junk starts at destdir/<first-component-of-absolute-destdir>. */
+        if (asprintf(&fix,
+            "set -e; cd '%s'; cp -a . '%s/'; "
+            "p='%s'; p=\"${p#/}\"; top=\"${p%%%%/*}\"; "
+            "if [ -n \"$top\" ]; then rm -rf '%s'/$top; fi",
+            nested, destdir, destdir, destdir) < 0)
+            ui_die("out of memory");
+        int frc = system(fix);
+        free(fix);
+        if (frc != 0) ui_warn("could not fully normalize doubled DESTDIR; package may install to wrong paths");
+    }
+    free(nested);
 
     /* Pack, install, record. */
     char *pkgdir = cache_dir("pkg");
@@ -262,14 +433,25 @@ int cmd_crush(const char *spec)
     ui_ok(g_uwu ? "crushed %s into the system~" : "installed %s %s", r.name, r.version);
     free(pkgpath); free(pkgdir); free(man); free(tarpath); free(local);
     free(destdir); free(src); free(path);
-    build_tmp_cleanup();
+    build_tmp_pop(tmp);
+    crushing_pop(r.name);
     return 0;
+}
+
+int cmd_crush(const char *spec)
+{
+    return crush_one(spec, 0, 0);
 }
 
 static int remove_package(const char *name, int purge)
 {
     Pkg p;
     if (!db_get(name, &p)) { ui_err("package not installed: %s", name); return -1; }
+
+    /* Snapshot deps before we delete the DB entry. */
+    char deps[sizeof(p.deps)];
+    snprintf(deps, sizeof(deps), "%s", p.deps);
+
     char *mpath;
     char *dir = db_pkgdir(name);
     if (asprintf(&mpath, "%s/manifest", dir) < 0) return -1;
@@ -312,6 +494,25 @@ static int remove_package(const char *name, int purge)
     }
     db_remove_entry(name);
     ui_ok(g_uwu ? "stripped %s away~" : "removed %s", name);
+
+    /* Autoremove: drop deps that were installed only for this package and are
+       no longer referenced by anything else. Skip base/system packages. */
+    const char *noauto = getenv("THIGH_NO_AUTOREMOVE");
+    if (noauto && *noauto) return 0;
+    char *tok = strdup(deps);
+    char *save = NULL;
+    for (char *d = strtok_r(tok, " \t", &save); d; d = strtok_r(NULL, " \t", &save)) {
+        if (!db_is_installed(d)) continue;
+        if (is_base_pkg(d)) { ui_info("keeping %s (base package)", d); continue; }
+        int refs = dependents_count(d);
+        if (refs > 0) {
+            ui_info("keeping %s (still needed by %d package(s))", d, refs);
+            continue;
+        }
+        ui_info("autoremove: %s (no longer needed)", d);
+        remove_package(d, purge);
+    }
+    free(tok);
     return 0;
 }
 
@@ -492,8 +693,8 @@ static int repo_sync_from(const char *from)
 }
 
 /* Refresh the recipe repo over HTTPS. Only replaces metadata, never rebuilds.
-   Called by the universal `dress` command, not exposed as a user command. */
-static int repo_refresh(void)
+   Called by `dress` and as a lazy fallback when a recipe is missing locally. */
+int repo_refresh(void)
 {
     const char *url = getenv("THIGH_REPO_URL");
     if (!url || !*url)

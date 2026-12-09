@@ -16,8 +16,18 @@ static void acquire_lock(void)
     char *path = path_join(dir, "lock");
     free(dir);
     g_lock_fd = open(path, O_CREAT | O_RDWR, 0644);
+    if (g_lock_fd < 0) {
+        int e = errno;
+        if (e == EACCES || e == EPERM) {
+            ui_err("no root permissions (try sudo): cannot open %s", path);
+            free(path);
+            exit(1);
+        }
+        ui_err("cannot open lock file %s: %s", path, strerror(e));
+        free(path);
+        exit(1);
+    }
     free(path);
-    if (g_lock_fd < 0) ui_die("cannot open lock file: %s", strerror(errno));
     if (flock(g_lock_fd, LOCK_EX) != 0) ui_die("another thigh is already running");
 }
 static void release_lock(void)
@@ -92,6 +102,15 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "peek")) {
         if (i >= argc) ui_die("peek needs a package name");
         char *p = recipe_find(argv[i]);
+        if (!p) {
+            const char *local = getenv("THIGH_REPO_SRC");
+            const char *offline = getenv("THIGH_OFFLINE");
+            if (!(local && *local) && !(offline && *offline)) {
+                ui_info("recipe not found locally, refreshing recipes...");
+                repo_refresh();
+                p = recipe_find(argv[i]);
+            }
+        }
         if (!p) ui_die("recipe not found: %s", argv[i]);
         Recipe r;
         if (recipe_load(p, &r) == 0) recipe_print(&r);

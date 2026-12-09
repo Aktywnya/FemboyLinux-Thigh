@@ -101,6 +101,7 @@ int cmd_maid(void);
 int cmd_dress(void);
 int cmd_pat(const char *name);
 int cmd_flex(void);
+int repo_refresh(void);
 
 
 #endif
