@@ -414,7 +414,12 @@ int manifest_check(const char *root, const char *manifest_path, int verbose)
             char *full = rooted(p);
             char got[1024] = {0};
             ssize_t n = readlink(full, got, sizeof(got) - 1);
-            if (n < 0 || strcmp(got, want)) { ui_err("broken link %s", p); bad++; }
+            struct stat lst;
+            /* readlink() succeeds for dangling links too, so also verify the
+               target exists. */
+            if (n < 0 || strcmp(got, want) || stat(full, &lst) != 0) {
+                ui_err("broken link %s", p); bad++;
+            }
             free(full);
         } else {
             char *sp = strchr(line, ' ');

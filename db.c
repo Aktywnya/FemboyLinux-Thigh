@@ -204,7 +204,7 @@ void db_put(const char *name, const Recipe *r, const char *manifest)
         if (nl) *nl = 0;
         char *sp = strchr(cur, ' ');
         if (sp && sp - cur == 64 && sp[1]) {
-            char *path = sp + 1;
+            char *path = trim(sp + 1);
             if (fn + strlen(path) + 2 > cap) {
                 cap = fn + strlen(path) + 4096;
                 char *nf = realloc(files, cap);

@@ -445,6 +445,11 @@ static int crush_one(const char *spec, int as_dep, int depth)
         char *cmd;
         if (asprintf(&cmd, "sh '%s'", script_path) < 0) ui_die("out of memory");
         rc = system(cmd);
+        /* system() returns a wait status, not the command's exit code. */
+        if (rc != 0) {
+            if (WIFEXITED(rc)) rc = WEXITSTATUS(rc);
+            else if (WIFSIGNALED(rc)) rc = 128 + WTERMSIG(rc);
+        }
         free(cmd);
     }
     if (rc != 0) ui_die("build failed for %s (exit %d). Re-run without --shy to see output, or check the build log.", r.name, rc);
@@ -549,6 +554,8 @@ static int remove_package(const char *name, int purge)
     size_t len = 0;
     char *txt = read_file(mpath, &len);
     free(mpath);
+    size_t ndirs = 0, cdirs = 0;
+    char **dirs = NULL;
     if (txt) {
         char *cur = txt;
         while (*cur) {
@@ -561,8 +568,14 @@ static int remove_package(const char *name, int purge)
                 char *full = rooted(trim(line + 1));
                 unlink(full); free(full);
             } else if (line[0] == 'd') {
-                char *full = rooted(trim(line + 1));
-                rmdir(full); free(full);
+                /* Manifests list parents before children; defer rmdir so the
+                   deepest directories go first. */
+                if (ndirs + 1 > cdirs) {
+                    cdirs = cdirs ? cdirs * 2 : 32;
+                    char **nd = realloc(dirs, cdirs * sizeof(char *));
+                    if (nd) dirs = nd;
+                }
+                if (dirs && ndirs < cdirs) dirs[ndirs++] = strdup(trim(line + 1));
             } else {
                 char *sp = strchr(line, ' ');
                 if (sp) { char *full = rooted(trim(sp + 1)); unlink(full); free(full); }
@@ -581,6 +594,13 @@ static int remove_package(const char *name, int purge)
         }
         free(save);
     }
+    for (ssize_t i = (ssize_t)ndirs - 1; i >= 0; i--) {
+        if (!dirs[i]) continue;
+        char *full = rooted(dirs[i]);
+        rmdir(full);
+        free(full); free(dirs[i]);
+    }
+    free(dirs);
     txn_set_stage("db");
     db_remove_entry(name);
     txn_clear();

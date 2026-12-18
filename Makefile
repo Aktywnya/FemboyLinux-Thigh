@@ -5,6 +5,8 @@ CFLAGS += -std=c11 -D_GNU_SOURCE -Wall -Wextra -I. -Ivendor/miniz -Ivendor/xz
 CFLAGS += -Ivendor/mbedtls/include -Ivendor/mbedtls/library
 LDFLAGS ?=
 
+.DEFAULT_GOAL := all
+
 MBEDTLS_SRC := $(wildcard vendor/mbedtls/library/*.c)
 MBEDTLS_OBJS := $(MBEDTLS_SRC:.c=.o)
 
@@ -16,6 +18,10 @@ VENDOR := $(VENDOR_XZ) $(VENDOR_MINIZ)
 
 OBJS := main.o ui.o sha256.o xz_sha256.o decomp.o fetch.o tls.o recipe.o db.o archive.o build.o
 OBJS += $(VENDOR:.c=.o) $(MBEDTLS_OBJS)
+
+# Header changes must rebuild the C files that include them. Without this,
+# bumping THIGH_VERSION in thigh.h leaves a stale binary behind.
+$(OBJS): thigh.h tls.h
 
 all: thigh
 
@@ -35,7 +41,10 @@ install: thigh
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
 	cp thigh $(DESTDIR)$(PREFIX)/bin/thigh
 
+test: thigh
+	bash tests/run.sh
+
 clean:
 	rm -f $(OBJS) thigh
 
-.PHONY: all clean install
+.PHONY: all clean install test
