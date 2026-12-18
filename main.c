@@ -85,6 +85,7 @@ int main(int argc, char **argv)
     acquire_lock();
     atexit(release_lock);
     db_init();
+    txn_recover();
 
     if (!strcmp(cmd, "crush")) {
         if (i >= argc) ui_die("crush needs a package name");

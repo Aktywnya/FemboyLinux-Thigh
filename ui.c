@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
+#include <fcntl.h>
 
 const char *g_root = "";
 int g_uwu = 0, g_shy = 0, g_monster = 0, g_force = 0, g_purge = 0;
@@ -135,6 +136,47 @@ int write_file(const char *path, const char *data, size_t len)
         ui_die("short write to %s: %s", path, strerror(errno));
     }
     if (fclose(f) != 0) ui_die("cannot close %s: %s", path, strerror(errno));
+    return 0;
+}
+
+int write_file_atomic(const char *path, const char *data, size_t len)
+{
+    char *tmp;
+    if (asprintf(&tmp, "%s.tmp", path) < 0) ui_die("out of memory");
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        if (errno == EACCES || errno == EPERM)
+            ui_die("no root permissions (try sudo): cannot write %s", tmp);
+        ui_die("cannot write %s: %s", tmp, strerror(errno));
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = errno; close(fd); unlink(tmp);
+            ui_die("write %s: %s", tmp, strerror(e));
+        }
+        off += (size_t)w;
+    }
+    if (fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); ui_die("fsync %s: %s", tmp, strerror(e)); }
+    if (close(fd) != 0) { int e = errno; unlink(tmp); ui_die("close %s: %s", tmp, strerror(e)); }
+    if (rename(tmp, path) != 0) {
+        int e = errno; unlink(tmp);
+        ui_die("rename %s -> %s: %s", tmp, path, strerror(e));
+    }
+    /* fsync directory for durability */
+    char *dir = strdup(path);
+    if (dir) {
+        char *sl = strrchr(dir, '/');
+        if (sl) {
+            *sl = 0;
+            int dfd = open(dir[0] ? dir : "/", O_RDONLY | O_DIRECTORY);
+            if (dfd >= 0) { fsync(dfd); close(dfd); }
+        }
+        free(dir);
+    }
+    free(tmp);
     return 0;
 }
 

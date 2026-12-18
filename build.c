@@ -266,27 +266,44 @@ static int crush_one(const char *spec, int as_dep, int depth)
         size_t raw_len = 0;
         void *raw = NULL;
         struct stat st;
+        int fetched = 0;
         if (stat(local, &st) == 0) {
             ui_info("using cached source %s", local);
             raw = read_file(local, &raw_len);
+            if (!raw) ui_die("cannot read cached source %s", local);
         } else {
             /* Specjalna forma komunikatu: bootstrap ma swoje klimaty~ */
             ui_info(g_uwu ? "warming thighs for %s~" : "warming thighs for %s", r.source);
             raw = fetch_url(r.source, &raw_len, &err);
             if (!raw) ui_die("fetch failed: %s", err ? err : "unknown error");
-            write_file(local, raw, raw_len);
+            fetched = 1;
         }
         if (r.sha256[0]) {
             char got[65];
             sha256_buf(raw, raw_len, got);
-            if (strcmp(got, r.sha256) != 0)
-                ui_die("sha256 mismatch for %s: got %s, want %s", r.name, got, r.sha256);
+            if (strcmp(got, r.sha256) != 0) {
+                if (!fetched) {
+                    /* Corrupt/stale cache: remove and re-fetch once. */
+                    ui_warn("cached source checksum mismatch for %s, re-fetching", r.name);
+                    free(raw); raw = NULL;
+                    unlink(local);
+                    raw = fetch_url(r.source, &raw_len, &err);
+                    if (!raw) ui_die("fetch failed: %s", err ? err : "unknown error");
+                    fetched = 1;
+                    sha256_buf(raw, raw_len, got);
+                    if (strcmp(got, r.sha256) != 0)
+                        ui_die("sha256 mismatch for %s: got %s, want %s", r.name, got, r.sha256);
+                } else {
+                    ui_die("sha256 mismatch for %s: got %s, want %s", r.name, got, r.sha256);
+                }
+            }
             ui_info("checksum OK");
         } else {
             char got[65];
             sha256_buf(raw, raw_len, got);
             ui_warn("recipe has no sha256; computed %s (pin it!)", got);
         }
+        if (fetched) write_file_atomic(local, raw, raw_len);
 
         /* Decompress into a .tar in the cache. */
         char *srcdir2 = cache_dir("src");
@@ -460,10 +477,21 @@ static int crush_one(const char *spec, int as_dep, int depth)
     char *pkgpath;
     if (asprintf(&pkgpath, "%s/%s-%s.tar", pkgdir, r.name, r.version) < 0) ui_die("out of memory");
     if (tar_pack(destdir, pkgpath) != 0) ui_die("cannot pack package");
+
+    Txn txn;
+    memset(&txn, 0, sizeof(txn));
+    snprintf(txn.op, sizeof(txn.op), "install");
+    snprintf(txn.name, sizeof(txn.name), "%s", r.name);
+    snprintf(txn.version, sizeof(txn.version), "%s", r.version);
+    snprintf(txn.stage, sizeof(txn.stage), "unpack");
+    snprintf(txn.pkg, sizeof(txn.pkg), "%s", pkgpath);
+    txn_begin(&txn);
+
     if (g_shy) { fprintf(stderr, "\r\033[36m[..]\033[0m installing %s [=========>              ]  40%%  extracting\033[K", r.name); fflush(stderr); }
     const char *target = g_root && *g_root ? g_root : "/";
     if (tar_extract(pkgpath, target) != 0) ui_die("cannot install package");
 
+    txn_set_stage("db");
     if (g_shy) { fprintf(stderr, "\r\033[36m[..]\033[0m installing %s [=================>      ]  70%%  recording\033[K", r.name); fflush(stderr); }
     char *man = path_join(tmp, "manifest");
     if (manifest_write(destdir, man) != 0) ui_die("cannot write manifest");
@@ -471,16 +499,16 @@ static int crush_one(const char *spec, int as_dep, int depth)
     char *mantext = read_file(man, &manlen);
     db_put(r.name, &r, mantext);
     free(mantext);
+    txn_clear();
     if (g_shy) { fprintf(stderr, "\r\033[36m[..]\033[0m installing %s [========================] 100%%  done\033[K\n", r.name); fflush(stderr); }
 
     /* Keep the recipe so peek/dress work on a fresh system. */
     char *repodir = rooted("/var/lib/thigh/repo");
-    char *repopath = path_join(repodir, "PLACEHOLDER");
-    free(repopath);
+    char *repopath;
     if (asprintf(&repopath, "%s/%s.recipe", repodir, r.name) < 0) ui_die("out of memory");
     size_t n = 0;
     char *rtext = read_file(path, &n);
-    if (rtext) { write_file(repopath, rtext, n); free(rtext); }
+    if (rtext) { write_file_atomic(repopath, rtext, n); free(rtext); }
     free(repopath); free(repodir);
 
     ui_ok(g_uwu ? "crushed %s into the system~" : "installed %s %s", r.name, r.version);
@@ -504,6 +532,14 @@ static int remove_package(const char *name, int purge)
     /* Snapshot deps before we delete the DB entry. */
     char deps[sizeof(p.deps)];
     snprintf(deps, sizeof(deps), "%s", p.deps);
+
+    Txn txn;
+    memset(&txn, 0, sizeof(txn));
+    snprintf(txn.op, sizeof(txn.op), "remove");
+    snprintf(txn.name, sizeof(txn.name), "%s", name);
+    snprintf(txn.version, sizeof(txn.version), "%s", p.version);
+    snprintf(txn.stage, sizeof(txn.stage), "files");
+    txn_begin(&txn);
 
     char *mpath;
     char *dir = db_pkgdir(name);
@@ -545,7 +581,9 @@ static int remove_package(const char *name, int purge)
         }
         free(save);
     }
+    txn_set_stage("db");
     db_remove_entry(name);
+    txn_clear();
     ui_ok(g_uwu ? "stripped %s away~" : "removed %s", name);
 
     /* Autoremove: drop deps that were installed only for this package and are
@@ -724,7 +762,7 @@ static int sync_cb(const char *path, const struct stat *st, int type, struct FTW
     free(parent);
     size_t len = 0;
     char *txt = read_file(path, &len);
-    if (txt) { write_file(dst, txt, len); free(txt); g_sync_count++; }
+    if (txt) { write_file_atomic(dst, txt, len); free(txt); g_sync_count++; }
     free(dst);
     return 0;
 }

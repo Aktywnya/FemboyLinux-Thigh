@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define THIGH_VERSION "0.3.4"
+#define THIGH_VERSION "0.3.5"
 
 /* Runtime options (set by main.c) */
 extern const char *g_root;    /* sysroot prefix, "" for live system */
@@ -32,6 +32,7 @@ char *rooted(const char *path);          /* g_root + path */
 void mkdir_p(const char *path);          /* mode 0755 */
 char *read_file(const char *path, size_t *len_out);
 int write_file(const char *path, const char *data, size_t len);
+int write_file_atomic(const char *path, const char *data, size_t len);
 char *trim(char *s);
 int count_nproc(void);
 
@@ -79,6 +80,14 @@ typedef struct {
     size_t nfiles;
 } Pkg;
 
+typedef struct {
+    char op[32];      /* install | remove */
+    char name[128];
+    char version[64];
+    char stage[32];   /* unpack | db | files */
+    char pkg[1024];   /* cached package tar path (install) */
+} Txn;
+
 void db_init(void);
 char *db_pkgdir(const char *name);
 int  db_get(const char *name, Pkg *p);   /* 1 = found */
@@ -87,6 +96,12 @@ void db_remove_entry(const char *name);
 int  db_is_installed(const char *name);
 void db_list_names(char ***names, size_t *n);
 void db_set_pin(const char *name, const char *ver);
+
+void txn_begin(const Txn *t);
+void txn_set_stage(const char *stage);
+void txn_clear(void);
+int  txn_read(Txn *t); /* 1 = active txn */
+int  txn_recover(void);
 
 /* Archive (archive.c) */
 int tar_pack(const char *dir, const char *out_path);
